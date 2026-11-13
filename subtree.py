@@ -24,8 +24,17 @@ SETTINGS_DEFAULTS = (
     ("copy_directories", lambda: []),
     ("protected_directories", lambda: []),
     ("copy_uncommitted_changes", lambda: True),
+    ("herdr_integration", lambda: True),
 )
+_BOOLEAN_SETTINGS = ("copy_uncommitted_changes", "herdr_integration")
 _COPY_GLOB_MAGIC = re.compile(r"[*?\[]")
+
+# R090003: where to look for the herdr executable when it is not on PATH
+# (Sublime's PATH often lacks per-user install dirs).
+HERDR_FALLBACK_DIRS = ("~/.local/bin", "~/.cargo/bin")
+# R090005: seconds per herdr invocation, local server vs. SSH-attached machine.
+HERDR_LOCAL_TIMEOUT = 5
+HERDR_REMOTE_TIMEOUT = 15
 
 # R030023: filename suffixes eligible for a path rewrite in a new worktree.
 # Edit this tuple to widen or narrow the rewrite; matching is case-sensitive
@@ -268,11 +277,12 @@ def _read_config(root):
                     raise ValueError(
                         "subtree_config.json: settings.{}[{}] is not a valid relative path: {!r}".format(key, i, entry)
                     )
-        flag = settings.get("copy_uncommitted_changes")
-        if flag is not None and not isinstance(flag, bool):
-            raise ValueError(
-                "subtree_config.json: settings.copy_uncommitted_changes must be a boolean."
-            )
+        for key in _BOOLEAN_SETTINGS:
+            flag = settings.get(key)
+            if flag is not None and not isinstance(flag, bool):
+                raise ValueError(
+                    "subtree_config.json: settings.{} must be a boolean.".format(key)
+                )
     return data
 
 
@@ -292,6 +302,12 @@ def _get_copy_uncommitted_changes(config):
     """R030024. Return `settings.copy_uncommitted_changes`, or True if absent."""
     settings = config.get("settings") or {}
     return bool(settings.get("copy_uncommitted_changes", True))
+
+
+def _get_herdr_integration(config):
+    """R090002. Return `settings.herdr_integration`, or True if absent."""
+    settings = config.get("settings") or {}
+    return bool(settings.get("herdr_integration", True))
 
 
 def _is_gitignored(worktree_dir, relpath):
@@ -1395,6 +1411,242 @@ def _status_changes_callback(op_label):
     return _cb
 
 
+class HerdrError(RuntimeError):
+    pass
+
+
+def _find_herdr_executable():
+    """R090003: resolve the herdr binary from PATH, then the fallback dirs."""
+    found = shutil.which("herdr")
+    if found:
+        return found
+    for directory in HERDR_FALLBACK_DIRS:
+        candidate = os.path.join(os.path.expanduser(directory), "herdr")
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def _herdr_error_text(stderr):
+    """herdr reports server errors as JSON on stderr; CLI errors as plain text."""
+    text = (stderr or "").strip()
+    try:
+        payload = json.loads(text)
+        error = payload.get("error") or {}
+        return "{}: {}".format(error.get("code", "error"), error.get("message", text))
+    except (ValueError, AttributeError):
+        return text or "herdr exited with a non-zero status"
+
+
+def _herdr_call(executable, args, machine=None):
+    """Run one herdr CLI invocation and return its parsed JSON stdout.
+
+    `machine` is a saved-machine profile id (R090004); None targets the local
+    server. Raises HerdrError on a missing binary, a timeout (R090005), a
+    non-zero exit, or unparseable output.
+    """
+    cmd = [executable]
+    if machine is not None:
+        cmd.extend(["--machine", machine])
+    cmd.extend(args)
+    timeout = HERDR_REMOTE_TIMEOUT if machine is not None else HERDR_LOCAL_TIMEOUT
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except FileNotFoundError:
+        raise HerdrError("`herdr` executable not found at {}".format(executable))
+    except subprocess.TimeoutExpired:
+        raise HerdrError("timed out after {}s".format(timeout))
+    if proc.returncode != 0:
+        raise HerdrError(_herdr_error_text(proc.stderr))
+    try:
+        return json.loads(proc.stdout)
+    except ValueError:
+        raise HerdrError("unparseable output: {!r}".format((proc.stdout or "")[:200]))
+
+
+def _herdr_list_machines(executable):
+    """R090004: enabled saved-machine profiles as (id, label) tuples."""
+    payload = _herdr_call(executable, ["machine", "list", "--json"])
+    if not isinstance(payload, list):
+        raise HerdrError("unexpected `machine list` output")
+    machines = []
+    for profile in payload:
+        if not isinstance(profile, dict) or not profile.get("enabled", False):
+            continue
+        machine_id = profile.get("id")
+        if not machine_id:
+            continue
+        machines.append((machine_id, profile.get("label") or machine_id))
+    return machines
+
+
+def _herdr_list_workspaces(executable, machine=None):
+    payload = _herdr_call(executable, ["workspace", "list"], machine=machine)
+    try:
+        workspaces = payload["result"]["workspaces"]
+    except (KeyError, TypeError):
+        raise HerdrError("unexpected `workspace list` output")
+    return [ws for ws in workspaces if isinstance(ws, dict)]
+
+
+def _herdr_norm_path(path, local):
+    """R090006: realpath locally; plain normalisation for a remote machine,
+    whose filesystem we cannot inspect (assumed to mirror the local layout)."""
+    if local:
+        return os.path.realpath(path)
+    return os.path.normpath(path)
+
+
+def _herdr_workspace_paths(workspace, local):
+    """Return (checkout_path, repo_root) normalised, or None when the
+    workspace carries no worktree provenance (R090006)."""
+    worktree = workspace.get("worktree")
+    if not isinstance(worktree, dict):
+        return None
+    checkout = worktree.get("checkout_path")
+    if not isinstance(checkout, str) or not checkout:
+        return None
+    repo_root = worktree.get("repo_root")
+    repo_root = _herdr_norm_path(repo_root, local) if isinstance(repo_root, str) else None
+    return _herdr_norm_path(checkout, local), repo_root
+
+
+def _herdr_match_parents(workspaces, main_dir, local):
+    """R090006: ids of workspaces whose checkout path is the main worktree."""
+    wanted = _herdr_norm_path(main_dir, local)
+    matched = []
+    for ws in workspaces:
+        paths = _herdr_workspace_paths(ws, local)
+        if paths is not None and paths[0] == wanted and ws.get("workspace_id"):
+            matched.append(ws["workspace_id"])
+    return matched
+
+
+def _herdr_match_linked(workspaces, main_dir, worktree_dir, local):
+    """R090008: ids of workspaces open on `worktree_dir` whose repo root is
+    the main worktree."""
+    wanted_main = _herdr_norm_path(main_dir, local)
+    wanted_dir = _herdr_norm_path(worktree_dir, local)
+    matched = []
+    for ws in workspaces:
+        paths = _herdr_workspace_paths(ws, local)
+        if paths is None or not ws.get("workspace_id"):
+            continue
+        if paths[0] == wanted_dir and paths[1] == wanted_main:
+            matched.append(ws["workspace_id"])
+    return matched
+
+
+def _herdr_sync(main_dir, worktree_dir, action):
+    """Mirror a Subtree worktree change into herdr (section 9 of the requirements).
+
+    `action` is "open" (R090007) or "close" (R090008). Never raises; returns a
+    dict with `available` (bool), `reason` (str, when unavailable), `acted`
+    (workspaces opened/closed), `failed` (herdr calls that failed),
+    `skipped` (targets that could not be listed) and `lines` (console log).
+    """
+    result = {
+        "available": False, "reason": "", "acted": 0, "failed": 0, "skipped": 0,
+        "lines": [],
+    }
+    executable = _find_herdr_executable()
+    if executable is None:
+        result["reason"] = "`herdr` not found on PATH or in {}".format(
+            ", ".join(HERDR_FALLBACK_DIRS)
+        )
+        return result
+    try:
+        local_workspaces = _herdr_list_workspaces(executable)
+    except HerdrError as e:
+        result["reason"] = "local herdr server unavailable ({})".format(e)
+        return result
+    result["available"] = True
+
+    targets = [(None, "local", local_workspaces)]
+    try:
+        machines = _herdr_list_machines(executable)
+    except HerdrError as e:
+        result["lines"].append("herdr: could not list saved machines ({})".format(e))
+        machines = []
+    for machine_id, label in machines:
+        try:
+            workspaces = _herdr_list_workspaces(executable, machine=machine_id)
+        except HerdrError as e:
+            result["skipped"] += 1
+            result["lines"].append("herdr [{}]: skipped ({})".format(label, e))
+            continue
+        targets.append((machine_id, label, workspaces))
+
+    for machine_id, label, workspaces in targets:
+        local = machine_id is None
+        if action == "open":
+            ids = _herdr_match_parents(workspaces, main_dir, local)
+        else:
+            ids = _herdr_match_linked(workspaces, main_dir, worktree_dir, local)
+        if not ids:
+            result["lines"].append("herdr [{}]: no matching workspace".format(label))
+            continue
+        for workspace_id in ids:
+            try:
+                if action == "open":
+                    payload = _herdr_call(
+                        executable,
+                        ["worktree", "open", "--workspace", workspace_id,
+                         "--path", worktree_dir, "--no-focus"],
+                        machine=machine_id,
+                    )
+                    opened = (payload.get("result") or {}) if isinstance(payload, dict) else {}
+                    verb = "already open" if opened.get("already_open") else "opened"
+                    opened_id = (opened.get("workspace") or {}).get("workspace_id", "?")
+                    result["lines"].append(
+                        "herdr [{}]: {} {} in workspace {} (parent {})".format(
+                            label, verb, worktree_dir, opened_id, workspace_id,
+                        )
+                    )
+                else:
+                    _herdr_call(
+                        executable, ["workspace", "close", workspace_id],
+                        machine=machine_id,
+                    )
+                    result["lines"].append(
+                        "herdr [{}]: closed workspace {} ({})".format(
+                            label, workspace_id, worktree_dir,
+                        )
+                    )
+                result["acted"] += 1
+            except HerdrError as e:
+                result["failed"] += 1
+                result["lines"].append(
+                    "herdr [{}]: {} failed for workspace {} ({})".format(
+                        label, action, workspace_id, e,
+                    )
+                )
+    return result
+
+
+def _herdr_after_operation(config, main_dir, worktree_dir, action, op_label):
+    """R090001 / R090009 / R090010: run the herdr sync for a finished
+    operation and report it. Best-effort: nothing here can fail the caller."""
+    if not _get_herdr_integration(config):
+        return None
+    result = _herdr_sync(main_dir, worktree_dir, action)
+    prefix = "Subtree ({}): ".format(op_label)
+    if not result["available"]:
+        print(prefix + "herdr integration skipped: " + result["reason"])
+        return result
+    for line in result["lines"]:
+        print(prefix + line)
+    if result["acted"] or result["failed"] or result["skipped"]:
+        verb = "opened in" if action == "open" else "closed in"
+        parts = ["{} {} herdr workspace(s)".format(verb, result["acted"])]
+        if result["failed"]:
+            parts.append("{} call(s) failed".format(result["failed"]))
+        if result["skipped"]:
+            parts.append("{} machine(s) unreachable".format(result["skipped"]))
+        sublime.status_message(prefix + ", ".join(parts))
+    return result
+
+
 def _open_project_and_close(window, project_path, op_label, close_window=True):
     """Open `project_path` via `subl --project`.
 
@@ -1636,6 +1888,13 @@ class SubtreeCreateCommand(sublime_plugin.WindowCommand):
             ),
             0,
         )
+        # R030025: mirror into herdr after the window is on its way (R090007).
+        try:
+            main_dir = _find_main_worktree(root, config)
+        except ValueError as e:
+            print("Subtree (Create): herdr integration skipped: {}".format(e))
+            return
+        _herdr_after_operation(config, main_dir, new_worktree_dir, "open", "Create")
 
 
 class SubtreeOpenCommand(sublime_plugin.WindowCommand):
@@ -1806,6 +2065,8 @@ class SubtreeOpenCommand(sublime_plugin.WindowCommand):
             ),
             0,
         )
+        # R040025: mirror into herdr after the window is on its way (R090007).
+        _herdr_after_operation(config, main_dir, new_worktree_dir, "open", "Open")
 
 
 class SubtreeSwitchCommand(sublime_plugin.WindowCommand):
@@ -2004,6 +2265,8 @@ class SubtreeRemoveCommand(sublime_plugin.WindowCommand):
         sublime.status_message(
             "Subtree: removed worktree '{}'{}".format(entry["name"], suffix)
         )
+        # R060019: close the worktree in herdr once it is gone (R090008).
+        _herdr_after_operation(config, main_dir, worktree_dir, "close", "Remove")
 
 
 class SubtreePruneCommand(sublime_plugin.WindowCommand):

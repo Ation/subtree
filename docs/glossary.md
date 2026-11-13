@@ -76,6 +76,18 @@ A path in a [worktree directory](#worktree-directory) that `git status --porcela
 
 A directory, given as a path relative to a [worktree directory](#worktree-directory) in `settings.protected_directories` of the [Subtree config file](#subtree-config-file), whose non-empty presence blocks [`remove`](requirements.md#6-remove-operation) ([R060018](requirements.md#6-remove-operation)). None by default.
 
+### Herdr workspace
+
+The top-level container of [Herdr](https://herdr.dev), a terminal workspace manager: one workspace per repository, task, or investigation, owning tabs and panes. Identified by an opaque, per-server id such as `w1`. A workspace opened through herdr's worktree commands carries git provenance — a [checkout path](#checkout-path), a repository root, and a linked-worktree flag — and is grouped under the workspace of its repository's primary checkout (its *parent* workspace). Workspaces created any other way carry no path and are invisible to Subtree's [herdr integration](requirements.md#9-herdr-integration).
+
+### Checkout path
+
+The filesystem path of the git checkout backing a [herdr workspace](#herdr-workspace), as reported by `herdr workspace list` under `worktree.checkout_path`. Subtree's [herdr integration](requirements.md#9-herdr-integration) selects a workspace by comparing its checkout path with the [main worktree](#main-worktree) directory ([R090006](requirements.md#9-herdr-integration)) or with a removed [worktree directory](#worktree-directory) ([R090008](requirements.md#9-herdr-integration)).
+
+### Saved machine
+
+A remote host that a herdr client knows how to reach over SSH and that runs its own, independent herdr server with its own [workspaces](#herdr-workspace) and ids. Subtree addresses each enabled saved machine separately through `herdr --machine <profile-id>` ([R090004](requirements.md#9-herdr-integration)) and assumes its filesystem mirrors the local layout when comparing paths ([R090006](requirements.md#9-herdr-integration)).
+
 ### Subtree config file
 
 [`subtree_config.json`](schemas/subtree_config.md) at the root directory; the source of truth for Subtree's view of the repository.

@@ -13,7 +13,8 @@ The [Subtree config file](../glossary.md#subtree-config-file) lives at the [root
     "settings": {
         "copy_directories": [".venv", ".idea"],
         "protected_directories": [".scratch"],
-        "copy_uncommitted_changes": true
+        "copy_uncommitted_changes": true,
+        "herdr_integration": true
     },
     "worktrees": [
         {
@@ -86,3 +87,7 @@ Intended for local-only artefacts such as Python virtualenvs (`.venv`), IDE cach
 When `true` (the default), [`create`](../requirements.md#3-create-operation) carries the [source worktree](../glossary.md#source-worktree)'s [uncommitted changes](../glossary.md#uncommitted-change) into the new worktree before the path rewrite runs ([R030024](../requirements.md#3-create-operation)): modified, staged, renamed, and untracked files are copied as working-tree content, and files deleted in the source are deleted in the new worktree. Everything arrives unstaged. Set the key to `false` to opt out. Gitignored files are never part of this set (use `settings.copy_directories` for those) and submodules are ignored ([R010004](../requirements.md#1-restrictions-and-general-requirements)).
 
 The key has no effect on [`open`](../requirements.md#4-open-operation) ([R040024](../requirements.md#4-open-operation)). A present value that is not a JSON boolean is a schema error and aborts the operation ([R030004](../requirements.md#3-create-operation)).
+
+### `settings.herdr_integration` *(boolean, optional, default `true`)*
+
+When `true` (the default), [`create`](../requirements.md#3-create-operation), [`open`](../requirements.md#4-open-operation), and [`remove`](../requirements.md#6-remove-operation) mirror their worktree changes into [Herdr](https://herdr.dev) as described in the [herdr integration](../requirements.md#9-herdr-integration) section: a new worktree is opened, without taking focus, in every local and [saved-machine](../glossary.md#saved-machine) [herdr workspace](../glossary.md#herdr-workspace) whose [checkout path](../glossary.md#checkout-path) is this repository's [main worktree](../glossary.md#main-worktree) ([R090007](../requirements.md#9-herdr-integration)), and a removed worktree's workspaces are closed ([R090008](../requirements.md#9-herdr-integration)). The integration is best-effort and silently inactive when herdr is not installed or not running ([R090003](../requirements.md#9-herdr-integration)). Set the key to `false` to keep Subtree from spawning `herdr` at all for this repository ([R090002](../requirements.md#9-herdr-integration)). A present value that is not a JSON boolean is a schema error and aborts the operation.

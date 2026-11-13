@@ -1598,6 +1598,7 @@ class TestCopyUncommittedChangesSetting(unittest.TestCase):
                     "custom": 1,
                     "protected_directories": [],
                     "copy_uncommitted_changes": True,
+                    "herdr_integration": True,
                 },
             )
 
