@@ -80,6 +80,10 @@ A directory, given as a path relative to a [worktree directory](#worktree-direct
 
 The top-level container of [Herdr](https://herdr.dev), a terminal workspace manager: one workspace per repository, task, or investigation, owning tabs and panes. Identified by an opaque, per-server id such as `w1`. A workspace opened through herdr's worktree commands carries git provenance — a [checkout path](#checkout-path), a repository root, and a linked-worktree flag — and is grouped under the workspace of its repository's primary checkout (its *parent* workspace). Workspaces created any other way carry no path and are invisible to Subtree's [herdr integration](requirements.md#9-herdr-integration).
 
+### Worktree workspace
+
+The [herdr workspace](#herdr-workspace) backing a single non-main [worktree directory](#worktree-directory): its [checkout path](#checkout-path) is that worktree directory and its repository root is the [main worktree](#main-worktree). Subtree opens one under each parent workspace after [`create`](requirements.md#3-create-operation) / [`open`](requirements.md#4-open-operation) ([R090007](requirements.md#9-herdr-integration)), lays out its tabs when it is newly created ([R090011](requirements.md#9-herdr-integration)), and closes it after [`remove`](requirements.md#6-remove-operation) ([R090008](requirements.md#9-herdr-integration)). Distinct from the [source worktree](#source-worktree), which is a git worktree, not a herdr workspace.
+
 ### Checkout path
 
 The filesystem path of the git checkout backing a [herdr workspace](#herdr-workspace), as reported by `herdr workspace list` under `worktree.checkout_path`. Subtree's [herdr integration](requirements.md#9-herdr-integration) selects a workspace by comparing its checkout path with the [main worktree](#main-worktree) directory ([R090006](requirements.md#9-herdr-integration)) or with a removed [worktree directory](#worktree-directory) ([R090008](requirements.md#9-herdr-integration)).

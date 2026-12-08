@@ -18,6 +18,9 @@ RESERVED_DIRNAMES = (WORKTREES_DIRNAME, SUBLIME_PROJECTS_DIRNAME)
 
 _INVALID_REPO_NAME_RE = re.compile(r"[\\/]|[\x00-\x1f]")
 
+# R090011: default tab labels for a newly created herdr worktree workspace.
+DEFAULT_HERDR_TABS = ("agent", "files", "review")
+
 # Every documented `settings` key with its default. `init` writes all of them
 # (R020003.4) and every config rewrite fills absent ones back in (R010005).
 SETTINGS_DEFAULTS = (
@@ -25,6 +28,7 @@ SETTINGS_DEFAULTS = (
     ("protected_directories", lambda: []),
     ("copy_uncommitted_changes", lambda: True),
     ("herdr_integration", lambda: True),
+    ("herdr_tabs", lambda: list(DEFAULT_HERDR_TABS)),
 )
 _BOOLEAN_SETTINGS = ("copy_uncommitted_changes", "herdr_integration")
 _COPY_GLOB_MAGIC = re.compile(r"[*?\[]")
@@ -277,6 +281,14 @@ def _read_config(root):
                     raise ValueError(
                         "subtree_config.json: settings.{}[{}] is not a valid relative path: {!r}".format(key, i, entry)
                     )
+        tabs = settings.get("herdr_tabs")
+        if tabs is not None:
+            if not isinstance(tabs, list) or not all(
+                isinstance(t, str) and t.strip() for t in tabs
+            ):
+                raise ValueError(
+                    "subtree_config.json: settings.herdr_tabs must be an array of non-empty strings."
+                )
         for key in _BOOLEAN_SETTINGS:
             flag = settings.get(key)
             if flag is not None and not isinstance(flag, bool):
@@ -302,6 +314,13 @@ def _get_copy_uncommitted_changes(config):
     """R030024. Return `settings.copy_uncommitted_changes`, or True if absent."""
     settings = config.get("settings") or {}
     return bool(settings.get("copy_uncommitted_changes", True))
+
+
+def _get_herdr_tabs(config):
+    """R090011. Return `settings.herdr_tabs`, or the default labels if absent."""
+    settings = config.get("settings") or {}
+    tabs = settings.get("herdr_tabs")
+    return list(DEFAULT_HERDR_TABS) if tabs is None else list(tabs)
 
 
 def _get_herdr_integration(config):
@@ -1537,10 +1556,30 @@ def _herdr_match_linked(workspaces, main_dir, worktree_dir, local):
     return matched
 
 
-def _herdr_sync(main_dir, worktree_dir, action):
+def _herdr_layout_tabs(executable, machine, opened, worktree_dir, tabs):
+    """R090011: rename the new worktree workspace's initial tab to `tabs[0]`
+    and create one tab per further label. Raises HerdrError on the first
+    failing call; nothing already made is rolled back."""
+    workspace = opened.get("workspace") or {}
+    workspace_id = workspace.get("workspace_id")
+    first_tab = workspace.get("active_tab_id")
+    if not workspace_id or not first_tab:
+        raise HerdrError("`worktree open` response lacks workspace or active tab id")
+    _herdr_call(executable, ["tab", "rename", first_tab, tabs[0]], machine=machine)
+    for label in tabs[1:]:
+        _herdr_call(
+            executable,
+            ["tab", "create", "--workspace", workspace_id, "--cwd", worktree_dir,
+             "--label", label, "--no-focus"],
+            machine=machine,
+        )
+
+
+def _herdr_sync(main_dir, worktree_dir, action, tabs=()):
     """Mirror a Subtree worktree change into herdr (section 9 of the requirements).
 
-    `action` is "open" (R090007) or "close" (R090008). Never raises; returns a
+    `action` is "open" (R090007) or "close" (R090008). `tabs` are the tab
+    labels for a newly created worktree workspace (R090011). Never raises; returns a
     dict with `available` (bool), `reason` (str, when unavailable), `acted`
     (workspaces opened/closed), `failed` (herdr calls that failed),
     `skipped` (targets that could not be listed) and `lines` (console log).
@@ -1603,6 +1642,23 @@ def _herdr_sync(main_dir, worktree_dir, action):
                             label, verb, worktree_dir, opened_id, workspace_id,
                         )
                     )
+                    if tabs and opened.get("already_open") is False:
+                        try:
+                            _herdr_layout_tabs(
+                                executable, machine_id, opened, worktree_dir, list(tabs),
+                            )
+                            result["lines"].append(
+                                "herdr [{}]: laid out tabs {} in workspace {}".format(
+                                    label, ", ".join(tabs), opened_id,
+                                )
+                            )
+                        except HerdrError as e:
+                            result["failed"] += 1
+                            result["lines"].append(
+                                "herdr [{}]: tab layout failed for workspace {} ({})".format(
+                                    label, opened_id, e,
+                                )
+                            )
                 else:
                     _herdr_call(
                         executable, ["workspace", "close", workspace_id],
@@ -1629,7 +1685,7 @@ def _herdr_after_operation(config, main_dir, worktree_dir, action, op_label):
     operation and report it. Best-effort: nothing here can fail the caller."""
     if not _get_herdr_integration(config):
         return None
-    result = _herdr_sync(main_dir, worktree_dir, action)
+    result = _herdr_sync(main_dir, worktree_dir, action, tabs=_get_herdr_tabs(config))
     prefix = "Subtree ({}): ".format(op_label)
     if not result["available"]:
         print(prefix + "herdr integration skipped: " + result["reason"])

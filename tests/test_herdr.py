@@ -335,6 +335,83 @@ class TestHerdrSyncOpen(_HerdrTestCase):
         self.assertEqual(self._commands(fake), [["/fake/herdr", "workspace", "list"]])
 
 
+class TestHerdrTabLayout(_HerdrTestCase):
+    """R090011 — lay out the tabs of a newly created worktree workspace."""
+
+    TABS = ["agent", "files", "review"]
+
+    def _responses(self, already_open=False, overrides=None):
+        responses = {
+            ("", "workspace list"): _ok(_workspace_list(_ws("w1", MAIN))),
+            ("", "machine list"): _ok(_machine_list((MACHINE_A, "Pi", True))),
+            (MACHINE_A, "workspace list"): _ok(_workspace_list(_ws("w7", MAIN))),
+            ("", "worktree open"): _ok({"result": {
+                "type": "worktree_opened", "already_open": already_open,
+                "workspace": {"workspace_id": "w9", "active_tab_id": "w9:t1"}}}),
+            (MACHINE_A, "worktree open"): _ok({"result": {
+                "type": "worktree_opened", "already_open": already_open,
+                "workspace": {"workspace_id": "w3", "active_tab_id": "w3:t1"}}}),
+            ("", "tab rename"): _ok({"result": {"type": "tab_info"}}),
+            ("", "tab create"): _ok({"result": {"type": "tab_created"}}),
+            (MACHINE_A, "tab rename"): _ok({"result": {"type": "tab_info"}}),
+            (MACHINE_A, "tab create"): _ok({"result": {"type": "tab_created"}}),
+        }
+        responses.update(overrides or {})
+        return responses
+
+    def _tab_commands(self, fake):
+        return [cmd for cmd in self._commands(fake) if "tab" in cmd]
+
+    def test_new_workspace_gets_tabs_in_order_on_every_target(self):
+        fake = self._install(self._responses())
+        result = subtree._herdr_sync(MAIN, NEW, "open", tabs=self.TABS)
+        self.assertEqual(result["acted"], 2)
+        self.assertEqual(result["failed"], 0)
+        self.assertEqual(self._tab_commands(fake), [
+            ["/fake/herdr", "tab", "rename", "w9:t1", "agent"],
+            ["/fake/herdr", "tab", "create", "--workspace", "w9", "--cwd", NEW,
+             "--label", "files", "--no-focus"],
+            ["/fake/herdr", "tab", "create", "--workspace", "w9", "--cwd", NEW,
+             "--label", "review", "--no-focus"],
+            ["/fake/herdr", "--machine", MACHINE_A, "tab", "rename", "w3:t1", "agent"],
+            ["/fake/herdr", "--machine", MACHINE_A, "tab", "create", "--workspace", "w3",
+             "--cwd", NEW, "--label", "files", "--no-focus"],
+            ["/fake/herdr", "--machine", MACHINE_A, "tab", "create", "--workspace", "w3",
+             "--cwd", NEW, "--label", "review", "--no-focus"],
+        ])
+
+    def test_already_open_workspace_is_left_alone(self):
+        fake = self._install(self._responses(already_open=True))
+        result = subtree._herdr_sync(MAIN, NEW, "open", tabs=self.TABS)
+        self.assertEqual(result["acted"], 2)
+        self.assertEqual(self._tab_commands(fake), [])
+
+    def test_empty_tab_list_disables_layout(self):
+        fake = self._install(self._responses())
+        subtree._herdr_sync(MAIN, NEW, "open", tabs=[])
+        self.assertEqual(self._tab_commands(fake), [])
+
+    def test_first_failing_tab_call_stops_layout_and_counts_once(self):
+        fake = self._install(self._responses(overrides={
+            ("", "tab create"): _err("internal", "boom"),
+        }))
+        result = subtree._herdr_sync(MAIN, NEW, "open", tabs=self.TABS)
+        self.assertEqual(result["acted"], 2)
+        self.assertEqual(result["failed"], 1)
+        local_tabs = [c for c in self._tab_commands(fake) if "--machine" not in c]
+        self.assertEqual(len(local_tabs), 2)  # rename + first create, then stop
+        self.assertTrue(any("tab" in line and "boom" in line for line in result["lines"]))
+
+    def test_missing_active_tab_id_counts_as_failure(self):
+        fake = self._install(self._responses(overrides={
+            ("", "worktree open"): _ok({"result": {
+                "already_open": False, "workspace": {"workspace_id": "w9"}}}),
+        }))
+        result = subtree._herdr_sync(MAIN, NEW, "open", tabs=self.TABS)
+        self.assertEqual(result["failed"], 1)
+        self.assertFalse(any("--machine" not in c for c in self._tab_commands(fake)))
+
+
 class TestHerdrSyncClose(_HerdrTestCase):
     """R090008 — close the removed worktree's workspace on every target."""
 
@@ -453,6 +530,50 @@ class TestHerdrIntegrationSetting(unittest.TestCase):
             with open(os.path.join(tmp, subtree.CONFIG_FILENAME)) as f:
                 written = json.load(f)
             self.assertEqual(written["settings"]["herdr_integration"], True)
+
+
+class TestHerdrTabsSetting(TestHerdrIntegrationSetting):
+    """R090011 — the `settings.herdr_tabs` key."""
+
+    def test_read_config_rejects_non_list_and_blank_labels(self):
+        for bad in ("agent", ["agent", ""], ["agent", 3]):
+            with tempfile.TemporaryDirectory() as tmp:
+                self._config_dir(tmp, {"herdr_tabs": bad})
+                with self.assertRaises(ValueError) as ctx:
+                    subtree._read_config(tmp)
+                self.assertIn("herdr_tabs", str(ctx.exception))
+
+    def test_getter_defaults_and_honours_empty_list(self):
+        self.assertEqual(subtree._get_herdr_tabs({}), ["agent", "files", "review"])
+        self.assertEqual(subtree._get_herdr_tabs({"settings": {"herdr_tabs": []}}), [])
+        self.assertEqual(subtree._get_herdr_tabs({"settings": {"herdr_tabs": ["x"]}}), ["x"])
+
+    def test_write_config_fills_in_default_tabs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self._config_dir(tmp, {})
+            subtree._write_config(tmp, config)
+            with open(os.path.join(tmp, subtree.CONFIG_FILENAME)) as f:
+                written = json.load(f)
+            self.assertEqual(written["settings"]["herdr_tabs"], ["agent", "files", "review"])
+
+    def test_after_operation_passes_configured_tabs(self):
+        fake = _FakeHerdr({
+            ("", "workspace list"): _ok(_workspace_list(_ws("w1", MAIN))),
+            ("", "machine list"): _ok([]),
+            ("", "worktree open"): _ok({"result": {
+                "already_open": False,
+                "workspace": {"workspace_id": "w9", "active_tab_id": "w9:t1"}}}),
+            ("", "tab rename"): _ok({"result": {}}),
+        })
+        original_run, original_find = subtree.subprocess.run, subtree._find_herdr_executable
+        subtree.subprocess.run, subtree._find_herdr_executable = fake, lambda: "/fake/herdr"
+        self.addCleanup(setattr, subtree.subprocess, "run", original_run)
+        self.addCleanup(setattr, subtree, "_find_herdr_executable", original_find)
+        subtree._herdr_after_operation(
+            {"settings": {"herdr_tabs": ["solo"]}}, MAIN, NEW, "open", "Create",
+        )
+        self.assertEqual([c for c, _ in fake.calls][-1],
+                         ["/fake/herdr", "tab", "rename", "w9:t1", "solo"])
 
 
 if __name__ == "__main__":

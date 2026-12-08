@@ -227,5 +227,6 @@ class TestInitSettingsDefaults(unittest.TestCase):
                     "protected_directories": [],
                     "copy_uncommitted_changes": True,
                     "herdr_integration": True,
+                    "herdr_tabs": ["agent", "files", "review"],
                 },
             )

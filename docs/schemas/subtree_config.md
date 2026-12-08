@@ -14,7 +14,8 @@ The [Subtree config file](../glossary.md#subtree-config-file) lives at the [root
         "copy_directories": [".venv", ".idea"],
         "protected_directories": [".scratch"],
         "copy_uncommitted_changes": true,
-        "herdr_integration": true
+        "herdr_integration": true,
+        "herdr_tabs": ["agent", "files", "review"]
     },
     "worktrees": [
         {
@@ -91,3 +92,7 @@ The key has no effect on [`open`](../requirements.md#4-open-operation) ([R040024
 ### `settings.herdr_integration` *(boolean, optional, default `true`)*
 
 When `true` (the default), [`create`](../requirements.md#3-create-operation), [`open`](../requirements.md#4-open-operation), and [`remove`](../requirements.md#6-remove-operation) mirror their worktree changes into [Herdr](https://herdr.dev) as described in the [herdr integration](../requirements.md#9-herdr-integration) section: a new worktree is opened, without taking focus, in every local and [saved-machine](../glossary.md#saved-machine) [herdr workspace](../glossary.md#herdr-workspace) whose [checkout path](../glossary.md#checkout-path) is this repository's [main worktree](../glossary.md#main-worktree) ([R090007](../requirements.md#9-herdr-integration)), and a removed worktree's workspaces are closed ([R090008](../requirements.md#9-herdr-integration)). The integration is best-effort and silently inactive when herdr is not installed or not running ([R090003](../requirements.md#9-herdr-integration)). Set the key to `false` to keep Subtree from spawning `herdr` at all for this repository ([R090002](../requirements.md#9-herdr-integration)). A present value that is not a JSON boolean is a schema error and aborts the operation.
+
+### `settings.herdr_tabs` *(array of strings, optional, default `["agent", "files", "review"]`)*
+
+Tab labels, in order, for a [worktree workspace](../glossary.md#worktree-workspace) that the [herdr integration](../requirements.md#9-herdr-integration) newly creates after [`create`](../requirements.md#3-create-operation) or [`open`](../requirements.md#4-open-operation) ([R090011](../requirements.md#9-herdr-integration)): the workspace's initial tab is renamed to the first label and one plain-shell tab, rooted at the new worktree directory, is created for each further label. A workspace that was already open is left alone. An empty array disables the tab layout; it has no effect when `settings.herdr_integration` is `false`. A present value that is not an array of non-empty strings is a schema error and aborts the operation.
